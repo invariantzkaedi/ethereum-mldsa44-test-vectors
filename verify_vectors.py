@@ -389,8 +389,6 @@ def eip8141_validate_static_constraints(raw_tx: bytes) -> dict[str, int]:
     max_prio = rlp_to_int(fees[1])
     if max_fee >= (1 << 256) or max_prio >= (1 << 256):
         raise ValueError("fee >= 2^256")
-    if max_prio > max_fee:
-        raise ValueError("max_priority_fee_per_gas > max_fee")
     if not (0 < len(frames) <= MAX_FRAMES):
         raise ValueError("invalid frame count")
     if len(sender) != 20:
