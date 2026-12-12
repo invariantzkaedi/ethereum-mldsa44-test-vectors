@@ -1,6 +1,7 @@
-# EIP-8557 (`MLDSA44_VERIFIER`) — 32-Byte Test Vectors & Edge-Case Corpus
+# EIP-8557 (`MLDSA44_VERIFIER`) — 32-Byte & EIP-8141 FrameTx Test Vectors
 
-Target PR: `ethereum/EIPs#12902` (pinned head `181e74322e6cbe48960293d61c096bbc95161fb1`)
+Target PR: `ethereum/EIPs#12902` (head `181e74322e6cbe48960293d61c096bbc95161fb1`)
+EIP-8141 Reference: `ethereum/EIPs` commit `745181a246d369f417fdf1f5bc07ca01a494bd68`
 
 ## ACVP Coverage Gap (Verified)
 
@@ -12,16 +13,22 @@ In `usnistgov/ACVP-Server` (`ML-DSA-sigVer-FIPS204/internalProjection.json`), th
 
 ## Contents
 
-- `mldsa44_32.rsp`: 50 valid FIPS 204 ML-DSA-44 (pure, empty context, 32-byte message) vectors formatted like `assets/eip-8051/mldsa65_32.rsp`. Independently generated with OpenSSL 3.5.5.
-- `mldsa44_eip8557_vectors.json`: Structured JSON containing the 50 valid 32-byte vectors (with `keccak256(pk)` keys), 14 FIPS 204 negative vectors (`HintBitUnpack` non-increasing indices, decreasing cumulative counts, count `> 80`, non-zero trailing hint bytes, `||z||_inf >= 2^17 - 78`, wrong lengths, context/key mismatches), and reference cases for the 6 EIP-8557 test categories (with Cases 1, 2, 3, 5 carrying standalone cryptographic checks and Cases 4, 6 clearly marked as EL execution-layer spec assertions).
-- `verify_vectors.py`: Zero-dependency Python verifier using OpenSSL 3.5+ (`libcrypto`) and pure-Python Keccak-256. Enforces exact counts (`50`/`50`/`14`), byte lengths, uniqueness, 1:1 RSP/JSON correspondence, and operational-vs-crypto OpenSSL status separation.
-- `generate_vectors.py`: Zero-dependency Python generator using OpenSSL 3.5+ (`libcrypto`) to synthesize fresh valid 32-byte empty-context ML-DSA-44 corpora in the same `.rsp` + JSON format.
-- `BENCHMARKS.md`: Cross-implementation ML-DSA-44 vs ML-DSA-65 verification timings with full environment/compiler metadata (provisional empirical data only).
+- `mldsa44_32.rsp`: 50 valid FIPS 204 ML-DSA-44 (pure, empty context, 32-byte message) vectors formatted like `assets/eip-8051/mldsa65_32.rsp`. Byte-identical to initial published commit `1fb5321a6a4e1f5c9e87163f0fd0e3f9d55cc23b`.
+- `mldsa44_eip8557_vectors.json` (`eip-8557-mldsa44-vectors-v3`):
+  - `valid_32b_vectors` (`50`): Preserved unchanged from `1fb5321a`, matching `mldsa44_32.rsp` 1-to-1 with `keccak256(pk)` keys.
+  - `fips204_negative_vectors` (`14`): Tagged with client-neutral `expected_result`, `failure_stage`, `expected_protocol_outcome`, and `spec_ref` covering `HintBitUnpack`, `||z||_inf >= 2^17 - 78`, wrong lengths (`2419`/`1311`), context mismatch, and commitment mismatch.
+  - `eip8141_sig_hash_vectors` (`5` canonical EIP-8141 `0x06` FrameTx transactions, `7` valid proof frames): End-to-end signed RLP `rawTransaction` fixtures covering real `compute_sig_hash(tx)` derivation (`zero_msg -> sigHash`), explicit 32-byte `msg` claims, Sepolia `chain_id=11155111` + KZG blob commitments + `ATOMIC_BATCH_FLAG`, and multi-`PROOF`-frame elision.
+  - `eip8141_negative_tx_vectors` (`7`): Tagged malformed/invalid canonical EIP-8141 `0x06` FrameTx vectors covering literal-zero signature (`INVALID_MSG_UNRESOLVED_ZERO` vs `compute_sig_hash`), wrong `key` binding, ERC-8543 `keccak256(0x01 || pk)` confusion, truncated/extended proof (`3731`/`3733` B), non-canonical hint padding, and `||z||_inf` norm violation.
+  - `eip8557_proof_frame_cases` (`Cases 1–6`): Client-neutral spec outcome expectations across cryptographic & EL boundaries (`INSUFFICIENT_VERIFIER_GAS`, `EXCEPTIONAL_HALT_CLAIM_ONLY_CALL`, etc.).
+- `verify_vectors.py`: Zero-dependency Python verifier using pure-Python Keccak-256, canonical EIP-8141 RLP + `compute_sig_hash`/`compute_tx_hash` + static validator (self-checked against all 5 `assets/eip-8141/transaction-hash-vectors.json` reference vectors), and OpenSSL 3.5+ (`libcrypto`).
+- `generate_vectors.py`: Zero-dependency Python generator using OpenSSL 3.5+ (`libcrypto`) for fresh `.rsp` and canonical EIP-8141 `compute_sig_hash` fixtures.
+- `BENCHMARKS.md`: Provisional cross-implementation ML-DSA-44 vs ML-DSA-65 verification timings.
 
 ## Independent Reproduction
 
 ```bash
-# Verify the published fixtures
+# Verify official EIP-8141 hash oracle (5/5), 50 .rsp/JSON valid, 14 tagged negative,
+# 5 real EIP-8141 compute_sig_hash FrameTx vectors (7 proofs), and 7 tagged negative FrameTx vectors
 python3 -O -B verify_vectors.py
 
 # Optionally generate fresh fixtures into a temporary directory

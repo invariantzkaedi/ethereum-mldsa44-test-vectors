@@ -3,8 +3,9 @@
 
 Generates fresh FIPS 204 ML-DSA-44 keypairs and signatures (note: OpenSSL ML-DSA signing
 uses hedged randomness by default, so freshly generated keys and signatures differ across
-runs; the 32-byte message schedule is deterministic, and each keccak256(pk) commitment is
-deterministic for its generated public key).
+runs; the 32-byte message schedule is deterministic, each keccak256(pk) commitment is
+deterministic for its generated public key, and EIP-8141 compute_sig_hash(tx) derivation
+from an unsigned FrameTx template is deterministic).
 -O -B safe (zero assert statements).
 """
 from __future__ import annotations
@@ -12,14 +13,25 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
-import os
 import sys
 from pathlib import Path
 
-from verify_vectors import _OSSL_PARAM, keccak256, load_openssl, ossl_verify_status
-
-PK_LEN = 1312
-SIG_LEN = 2420
+from verify_vectors import (
+    _OSSL_PARAM,
+    MODE_PROOF,
+    MODE_SENDER,
+    MODE_VERIFY,
+    APPROVE_EXECUTION,
+    APPROVE_PAYMENT,
+    PK_LEN,
+    SIG_LEN,
+    eip8141_build_raw_tx,
+    eip8141_compute_hashes,
+    eip8141_validate_static_constraints,
+    keccak256,
+    load_openssl,
+    ossl_verify_status,
+)
 
 
 def load_openssl_sign():
@@ -70,8 +82,95 @@ def generate_one(lib, msg: bytes) -> tuple[bytes, bytes]:
         lib.EVP_PKEY_free(pkey)
 
 
+def generate_with_existing_key(lib, pkey, msg: bytes) -> bytes:
+    mctx = lib.EVP_MD_CTX_new()
+    if not mctx:
+        raise RuntimeError("EVP_MD_CTX_new failed")
+    try:
+        cbuf = ctypes.create_string_buffer(0)
+        prm = (_OSSL_PARAM * 2)(
+            lib.OSSL_PARAM_construct_octet_string(b"context-string", ctypes.cast(cbuf, ctypes.c_void_p), 0),
+            lib.OSSL_PARAM_construct_end(),
+        )
+        if lib.EVP_DigestSignInit_ex(mctx, None, None, None, None, pkey, prm) != 1:
+            raise RuntimeError("EVP_DigestSignInit_ex failed")
+        sig_len = ctypes.c_size_t(SIG_LEN)
+        sig_buf = ctypes.create_string_buffer(SIG_LEN)
+        if lib.EVP_DigestSign(mctx, sig_buf, ctypes.byref(sig_len), msg, len(msg)) != 1:
+            raise RuntimeError("EVP_DigestSign failed")
+        return sig_buf.raw
+    finally:
+        lib.EVP_MD_CTX_free(mctx)
+
+
+def generate_sample_eip8141_sighash_tx(lib) -> dict:
+    """Synthesize a fresh canonical EIP-8141 FrameTx and sign its real compute_sig_hash(tx)."""
+    pkey = lib.EVP_PKEY_Q_keygen(None, None, b"ML-DSA-44")
+    if not pkey:
+        raise RuntimeError("EVP_PKEY_Q_keygen(ML-DSA-44) failed")
+    try:
+        pk_len = ctypes.c_size_t(PK_LEN)
+        pk_buf = ctypes.create_string_buffer(PK_LEN)
+        if lib.EVP_PKEY_get_raw_public_key(pkey, pk_buf, ctypes.byref(pk_len)) != 1:
+            raise RuntimeError("EVP_PKEY_get_raw_public_key failed")
+        pk = pk_buf.raw
+        key_k = keccak256(pk)
+        tx_dict = {
+            "chain_id": 1,
+            "nonce_keys": [],
+            "nonce": 0,
+            "sender": "0x1111111111111111111111111111111111111111",
+            "frames": [
+                {
+                    "mode": MODE_PROOF,
+                    "flags": 0,
+                    "target": "0x00000000000000000000000000000000000081a4",
+                    "limits": {"execution": 120000, "state": 0},
+                    "value": 0,
+                    "data": "0x" + key_k.hex() + ("00" * 32) + pk.hex() + ("00" * SIG_LEN),
+                },
+                {
+                    "mode": MODE_VERIFY,
+                    "flags": APPROVE_EXECUTION | APPROVE_PAYMENT,
+                    "target": None,
+                    "limits": {"execution": 80000, "state": 0},
+                    "value": 0,
+                    "data": "0x12345678",
+                },
+                {
+                    "mode": MODE_SENDER,
+                    "flags": 0,
+                    "target": "0x3333333333333333333333333333333333333333",
+                    "limits": {"execution": 50000, "state": 0},
+                    "value": 1000000000000000,
+                    "data": "0x",
+                },
+            ],
+            "fees": {"max_fee": 100000000000, "max_priority_fee_per_gas": 1000000000},
+            "blob_versioned_hashes": [],
+        }
+        sig_hash = eip8141_compute_hashes(eip8141_build_raw_tx(tx_dict))["sig_hash"]
+        sig = generate_with_existing_key(lib, pkey, sig_hash)
+        tx_dict["frames"][0]["data"] = "0x" + key_k.hex() + ("00" * 32) + pk.hex() + sig.hex()
+        raw = eip8141_build_raw_tx(tx_dict)
+        eip8141_validate_static_constraints(raw)
+        comp = eip8141_compute_hashes(raw)
+        if ossl_verify_status(lib, pk, sig, comp["sig_hash"]) != "VALID":
+            raise RuntimeError("Generated EIP-8141 sigHash signature failed verification")
+        return {
+            "rawTransaction": "0x" + raw.hex(),
+            "sigHash": "0x" + comp["sig_hash"].hex(),
+            "txHash": "0x" + comp["tx_hash"].hex(),
+            "key_keccak256": key_k.hex(),
+            "pk": pk.hex(),
+            "sig": sig.hex(),
+        }
+    finally:
+        lib.EVP_PKEY_free(pkey)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate ML-DSA-44 32-byte empty-context fixtures via OpenSSL 3.5+.")
+    parser = argparse.ArgumentParser(description="Generate ML-DSA-44 32-byte empty-context & EIP-8141 sigHash fixtures via OpenSSL 3.5+.")
     parser.add_argument("--count", type=int, default=50)
     parser.add_argument("--out-dir", type=Path, default=Path("."))
     args = parser.parse_args()
@@ -119,9 +218,10 @@ def main() -> int:
             "expected": True,
         })
 
-    (args.out_dir / "mldsa44_32.rsp").write_text("\n".join(rsp_lines), encoding="utf-8")
-    (args.out_dir / "mldsa44_32_generated.json").write_bytes((json.dumps({"count": len(json_records), "valid_32b_vectors": json_records}, indent=2) + "\n").encode("utf-8"))
-    print(f"OK: generated and verified {len(json_records)} ML-DSA-44 32-byte empty-context fixtures in {args.out_dir}")
+    sample_tx = generate_sample_eip8141_sighash_tx(lib)
+    (args.out_dir / "mldsa44_32.rsp").write_text("\n".join(rsp_lines), encoding="utf-8", newline="\n")
+    (args.out_dir / "mldsa44_32_generated.json").write_bytes((json.dumps({"count": len(json_records), "valid_32b_vectors": json_records, "sample_eip8141_sighash_tx": sample_tx}, indent=2) + "\n").encode("utf-8"))
+    print(f"OK: generated and verified {len(json_records)} ML-DSA-44 32-byte empty-context fixtures + 1 canonical EIP-8141 sigHash tx in {args.out_dir}")
     return 0
 
 
