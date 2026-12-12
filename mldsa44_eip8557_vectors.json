@@ -5,6 +5,17 @@
   "pr_head_sha": "181e74322e6cbe48960293d61c096bbc95161fb1",
   "eip8141_spec_commit": "745181a246d369f417fdf1f5bc07ca01a494bd68",
   "provenance": "50 valid 32-byte empty-context ML-DSA-44 vectors preserved identically from commit 1fb5321a; 14 FIPS 204 negative vectors tagged with explicit client-neutral expected failure outcomes; 5 canonical EIP-8141 FrameTx vectors signed over real compute_sig_hash(tx) / explicit_msg via OpenSSL 3.5+; 7 tagged negative EIP-8141 FrameTx vectors; cross-verified across OpenSSL 3.5.5, RustCrypto ml-dsa 0.1.3, Clang/GCC C99, and ZCC WASM32/ELF64.",
+  "metadata_semantics": {
+    "diagnostic_fields": [
+      "expected_result",
+      "failure_stage"
+    ],
+    "consensus_fields": [
+      "expected_protocol_outcome",
+      "spec_ref"
+    ],
+    "note": "expected_result and failure_stage are non-consensus client diagnostic classifications; consensus-required behavior is specified by expected_protocol_outcome and spec_ref. MLDSA44_VERIFIER_GAS remains TBD/symbolic pending upstream specification."
+  },
   "expected_counts": {
     "valid_32b_vectors": 50,
     "fips204_negative_vectors": 14,
@@ -16,7 +27,9 @@
     "MLDSA44_PK_LENGTH": 1312,
     "MLDSA44_SIG_LENGTH": 2420,
     "MLDSA44_PROOF_LENGTH": 3732,
-    "EIP8557_INPUT_LENGTH": 3796
+    "EIP8557_INPUT_LENGTH": 3796,
+    "EIP8141_MAX_FRAMES": 64,
+    "EIP8141_TX_MAX_GAS_LIMIT": 16777216
   },
   "valid_32b_vectors": [
     {
@@ -747,7 +760,9 @@
           "expected_hasclaim_unresolved_zero": 0
         }
       ],
-      "expected_tx_valid": true
+      "expected_claim_valid": true,
+      "expected_tx_valid_conditional": true,
+      "tx_validity_preconditions": "Full transaction validity additionally requires account state, valid VERIFY frame authorization (APPROVE), sufficient payer balance, and adequate execution gas."
     },
     {
       "id": "eip8141:single_proof_sepolia_blobs_batch",
@@ -834,7 +849,9 @@
           "expected_hasclaim_unresolved_zero": 0
         }
       ],
-      "expected_tx_valid": true
+      "expected_claim_valid": true,
+      "expected_tx_valid_conditional": true,
+      "tx_validity_preconditions": "Full transaction validity additionally requires account state, valid VERIFY frame authorization (APPROVE), sufficient payer balance, and adequate execution gas."
     },
     {
       "id": "eip8141:explicit_msg_claim_not_sighash",
@@ -897,7 +914,9 @@
           "expected_hasclaim_sig_hash": 0
         }
       ],
-      "expected_tx_valid": true
+      "expected_claim_valid": true,
+      "expected_tx_valid_conditional": true,
+      "tx_validity_preconditions": "Full transaction validity additionally requires account state, valid VERIFY frame authorization (APPROVE), sufficient payer balance, and adequate execution gas."
     },
     {
       "id": "eip8141:multi_proof_two_mldsa44_sighash",
@@ -985,7 +1004,9 @@
           "expected_hasclaim_unresolved_zero": 0
         }
       ],
-      "expected_tx_valid": true
+      "expected_claim_valid": true,
+      "expected_tx_valid_conditional": true,
+      "tx_validity_preconditions": "Full transaction validity additionally requires account state, valid VERIFY frame authorization (APPROVE), sufficient payer balance, and adequate execution gas."
     },
     {
       "id": "eip8141:multi_proof_sighash_plus_explicit",
@@ -1073,7 +1094,9 @@
           "expected_hasclaim_sig_hash": 0
         }
       ],
-      "expected_tx_valid": true
+      "expected_claim_valid": true,
+      "expected_tx_valid_conditional": true,
+      "tx_validity_preconditions": "Full transaction validity additionally requires account state, valid VERIFY frame authorization (APPROVE), sufficient payer balance, and adequate execution gas."
     }
   ],
   "eip8141_negative_tx_vectors": [
@@ -1207,7 +1230,7 @@
   "eip8557_proof_frame_cases": {
     "case_1_zero_msg_resolves_to_sig_hash": {
       "scope": "cryptographic_claim_verifiable_standalone",
-      "note": "Cryptographic signature over resolved_sig_hash is verified standalone; sig_hash derivation itself requires an EIP-8141 EL client.",
+      "note": "Standalone cryptographic signature over resolved_sig_hash is verified here; canonical EIP-8141 compute_sig_hash(tx) derivation is independently implemented and 5/5 oracle-verified in verify_vectors.py and exercised end-to-end in eip8141_sig_hash_vectors; live TXPARAM(0x08)/HASCLAIM execution remains an EIP-8141 execution-layer client test.",
       "frame_msg_field": "0000000000000000000000000000000000000000000000000000000000000000",
       "resolved_sig_hash": "6206ec7b4dbf2735a93267e3cbcc16a60b29da74dc04628c61ed3911fc73b572",
       "key_keccak256": "6268be8754cb09892a3546b7380f65c4bd19037b6ad683542ea4a1d9e674f4ae",
@@ -1306,7 +1329,7 @@
           "expected_protocol_outcome": {
             "verifier_return": true,
             "claim_holds": true,
-            "tx_valid": true,
+            "enclosing_tx_valid_if_otherwise_valid": true,
             "call_halted_exceptionally": false
           },
           "spec_ref": "EIP-8557 Protocol verifier (remaining gas covers `MLDSA44_VERIFIER_GAS`)"
@@ -1419,7 +1442,7 @@
     },
     "case_6_claim_only_direct_call_halts": {
       "scope": "execution_layer_spec_assertion_requires_eip8141_el_client",
-      "note": "EVM opcode halt rule for non-PROOF frame CALL/STATICCALL to address(0x81a4); caller continues and opcode pushes 0 while callee consumes forwarded gas and halts exceptionally.",
+      "note": "EVM opcode halt rule for non-PROOF frame CALL/STATICCALL to address(0x81a4); callee consumes forwarded gas and halts exceptionally while caller continues and pushes 0. That halted call alone does not invalidate the transaction, though overall tx validity depends on account state, authorization, fee payment, and remaining frame execution.",
       "subcases": {
         "STATICCALL": {
           "expected_result": "EXCEPTIONAL_HALT_CLAIM_ONLY_CALL",
@@ -1427,7 +1450,7 @@
           "expected_protocol_outcome": {
             "verifier_return": null,
             "claim_holds": false,
-            "tx_valid": true,
+            "enclosing_tx_valid_if_otherwise_valid": true,
             "call_halted_exceptionally": true,
             "caller_push_value": 0
           },
@@ -1439,7 +1462,7 @@
           "expected_protocol_outcome": {
             "verifier_return": null,
             "claim_holds": false,
-            "tx_valid": true,
+            "enclosing_tx_valid_if_otherwise_valid": true,
             "call_halted_exceptionally": true,
             "caller_push_value": 0
           },

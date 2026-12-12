@@ -9,11 +9,13 @@ Enforces:
 - Exact byte lengths (pk=1312, sig=2420, msg=32, sm=2452, key=32) and uniqueness across 50-corpus
 - 100% 1-to-1 correspondence between mldsa44_32.rsp and mldsa44_eip8557_vectors.json
 - Explicit separation of OpenSSL operational errors (OP_ERROR) from cryptographic rejection
-- Client-neutral expected failure tags (`expected_result`, `failure_stage`,
-  `expected_protocol_outcome`, `spec_ref`) on every negative case
+- Exact EIP-8141 static limits (MAX_FRAMES = 64, max(intrinsic_gas + exec_gas, calldata_floor_gas)
+  <= TX_MAX_GAS_LIMIT) plus frame-count and gas-cap boundary self-tests
+- Strict negative metadata validation distinguishing diagnostic tags (expected_result, failure_stage)
+  from consensus protocol outcomes (expected_protocol_outcome, spec_ref) plus negative controls
 - Full EIP-8141 RLP round-trip, static frame constraint validation, `compute_sig_hash` /
-  `compute_tx_hash` recomputation, `resolve_claim`, and OpenSSL ML-DSA-44 verification for every
-  EIP-8141 valid and negative transaction vector.
+  `compute_tx_hash` recomputation, `resolve_claim`, conditional EL scope checks, and OpenSSL
+  ML-DSA-44 verification for every EIP-8141 valid and negative transaction vector.
 
 Requires Python 3.10+ and OpenSSL 3.5+ (libcrypto.so.3 on Linux/WSL or libcrypto-3-x64.dll on Windows).
 -O -B safe (zero assert statements).
@@ -48,8 +50,14 @@ APPROVE_SCOPE_MASK = 0x03
 ATOMIC_BATCH_FLAG = 0x04
 VERSIONED_HASH_VERSION_KZG = 0x01
 MLDSA44_VERIFIER_ADDR = bytes.fromhex("00000000000000000000000000000000000081a4")
-MAX_FRAMES = 1000
+MAX_FRAMES = 64
 TX_MAX_GAS_LIMIT = 16_777_216
+FRAME_TX_INTRINSIC_COST = 12_000
+FRAME_TX_PER_FRAME_COST = 475
+TX_VALUE_COST = 6_000
+STANDARD_TOKEN_COST = 4
+TOTAL_COST_FLOOR_PER_TOKEN = 16
+FLOOR_GAS_PER_BYTE = TOTAL_COST_FLOOR_PER_TOKEN * 4
 
 RC = [
     0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
@@ -308,8 +316,59 @@ def eip8141_compute_hashes(raw_tx: bytes) -> dict:
     }
 
 
-def eip8141_validate_static_constraints(raw_tx: bytes) -> None:
-    """Validate EIP-8141 static transaction & proof-frame constraints."""
+def eip8141_tokens_in(data: bytes) -> int:
+    zero_bytes = data.count(b"\x00")
+    nonzero_bytes = len(data) - zero_bytes
+    return zero_bytes + nonzero_bytes * 4
+
+
+def eip8141_floor_tokens_in(data: bytes) -> int:
+    return len(data) * 4
+
+
+def eip8141_frame_data_tokens(mode: int, data: bytes) -> int:
+    if mode == MODE_PROOF:
+        return eip8141_tokens_in(data[:64]) + eip8141_floor_tokens_in(data[64:])
+    return eip8141_tokens_in(data)
+
+
+def eip8141_calc_gas_bounds(payload: list) -> dict[str, int]:
+    """Compute pinned EIP-8141 intrinsic gas, calldata floor gas, execution gas, and static cap bound."""
+    sender = payload[3]
+    frames = payload[4]
+    frame_data_cost = 0
+    value_transfer_cost = 0
+    content_bytes = 0
+    total_frame_execution_gas = 0
+    for f in frames:
+        mode = rlp_to_int(f[0])
+        target = f[2]
+        exec_lim = rlp_to_int(f[3][0])
+        value = rlp_to_int(f[4])
+        data = f[5]
+        frame_data_cost += STANDARD_TOKEN_COST * eip8141_frame_data_tokens(mode, data)
+        if value > 0 and target != b"" and target != sender:
+            value_transfer_cost += TX_VALUE_COST
+        content_bytes += len(rlp_encode(f))
+        total_frame_execution_gas += exec_lim
+    intrinsic_gas = (
+        FRAME_TX_INTRINSIC_COST
+        + len(frames) * FRAME_TX_PER_FRAME_COST
+        + frame_data_cost
+        + value_transfer_cost
+    )
+    calldata_floor_gas = FRAME_TX_INTRINSIC_COST + FLOOR_GAS_PER_BYTE * content_bytes
+    tx_gas_bound = max(intrinsic_gas + total_frame_execution_gas, calldata_floor_gas)
+    return {
+        "intrinsic_gas": intrinsic_gas,
+        "total_frame_execution_gas": total_frame_execution_gas,
+        "calldata_floor_gas": calldata_floor_gas,
+        "tx_gas_bound": tx_gas_bound,
+    }
+
+
+def eip8141_validate_static_constraints(raw_tx: bytes) -> dict[str, int]:
+    """Validate EIP-8141 static transaction, proof-frame, and complete static gas bounds."""
     if not raw_tx or raw_tx[0] != FRAME_TX_TYPE:
         raise ValueError("Invalid tx type")
     p = rlp_decode(raw_tx[1:])
@@ -326,8 +385,12 @@ def eip8141_validate_static_constraints(raw_tx: bytes) -> None:
         raise ValueError("nonce_keys must be empty")
     if nonce >= (1 << 64) - 1:
         raise ValueError("nonce >= 2^64 - 1")
-    if rlp_to_int(fees[0]) >= (1 << 256) or rlp_to_int(fees[1]) >= (1 << 256):
+    max_fee = rlp_to_int(fees[0])
+    max_prio = rlp_to_int(fees[1])
+    if max_fee >= (1 << 256) or max_prio >= (1 << 256):
         raise ValueError("fee >= 2^256")
+    if max_prio > max_fee:
+        raise ValueError("max_priority_fee_per_gas > max_fee")
     if not (0 < len(frames) <= MAX_FRAMES):
         raise ValueError("invalid frame count")
     if len(sender) != 20:
@@ -374,6 +437,112 @@ def eip8141_validate_static_constraints(raw_tx: bytes) -> None:
         if (flags & ATOMIC_BATCH_FLAG) or (i > 0 and (rlp_to_int(frames[i - 1][1]) & ATOMIC_BATCH_FLAG)):
             if (flags & APPROVE_SCOPE_MASK) != 0:
                 raise ValueError("atomic batch frame cannot carry approve scope")
+    bounds = eip8141_calc_gas_bounds(p)
+    if bounds["tx_gas_bound"] > TX_MAX_GAS_LIMIT:
+        raise ValueError(f"tx gas bound {bounds['tx_gas_bound']} exceeds TX_MAX_GAS_LIMIT {TX_MAX_GAS_LIMIT}")
+    return bounds
+
+
+def _make_synthetic_frame_tx(frames: list[dict]) -> bytes:
+    return eip8141_build_raw_tx({
+        "chain_id": 1,
+        "nonce_keys": [],
+        "nonce": 0,
+        "sender": "0x1111111111111111111111111111111111111111",
+        "frames": frames,
+        "fees": {"max_fee": 1000000000, "max_priority_fee_per_gas": 1000000},
+        "blob_versioned_hashes": [],
+    })
+
+
+def verify_eip8141_static_constraint_boundaries() -> dict[str, str]:
+    """Self-test EKK-01 frame count (0, 1, 64, 65) and EKK-02 gas-cap boundaries."""
+    base_frame = {
+        "mode": MODE_DEFAULT,
+        "flags": 0,
+        "target": "0x2222222222222222222222222222222222222222",
+        "limits": {"execution": 21000, "state": 0},
+        "value": 0,
+        "data": "0x",
+    }
+
+    # EKK-01: 0 frames -> reject; 1 frame -> accept; 64 frames -> accept; 65 frames -> reject
+    try:
+        eip8141_validate_static_constraints(_make_synthetic_frame_tx([]))
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("EKK-01 boundary failure: 0 frames unexpectedly accepted")
+
+    eip8141_validate_static_constraints(_make_synthetic_frame_tx([dict(base_frame)]))
+    eip8141_validate_static_constraints(_make_synthetic_frame_tx([dict(base_frame) for _ in range(MAX_FRAMES)]))
+
+    try:
+        eip8141_validate_static_constraints(_make_synthetic_frame_tx([dict(base_frame) for _ in range(MAX_FRAMES + 1)]))
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("EKK-01 boundary failure: 65 frames unexpectedly accepted")
+
+    # EKK-02: exact intrinsic + exec cap (TX_MAX_GAS_LIMIT accepted, TX_MAX_GAS_LIMIT + 1 rejected)
+    probe = _make_synthetic_frame_tx([{
+        "mode": MODE_DEFAULT,
+        "flags": 0,
+        "target": "0x2222222222222222222222222222222222222222",
+        "limits": {"execution": 0, "state": 0},
+        "value": 0,
+        "data": "0x",
+    }])
+    probe_bounds = eip8141_validate_static_constraints(probe)
+    exact_exec = TX_MAX_GAS_LIMIT - probe_bounds["intrinsic_gas"]
+    at_cap = _make_synthetic_frame_tx([{
+        "mode": MODE_DEFAULT,
+        "flags": 0,
+        "target": "0x2222222222222222222222222222222222222222",
+        "limits": {"execution": exact_exec, "state": 0},
+        "value": 0,
+        "data": "0x",
+    }])
+    at_cap_bounds = eip8141_validate_static_constraints(at_cap)
+    if at_cap_bounds["tx_gas_bound"] != TX_MAX_GAS_LIMIT:
+        raise RuntimeError(f"EKK-02 exact cap mismatch: {at_cap_bounds}")
+
+    over_cap = _make_synthetic_frame_tx([{
+        "mode": MODE_DEFAULT,
+        "flags": 0,
+        "target": "0x2222222222222222222222222222222222222222",
+        "limits": {"execution": exact_exec + 1, "state": 0},
+        "value": 0,
+        "data": "0x",
+    }])
+    try:
+        eip8141_validate_static_constraints(over_cap)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("EKK-02 boundary failure: intrinsic+exec > TX_MAX_GAS_LIMIT unexpectedly accepted")
+
+    # EKK-02: calldata_floor_gas > TX_MAX_GAS_LIMIT even when intrinsic + exec < TX_MAX_GAS_LIMIT
+    floor_over_tx = _make_synthetic_frame_tx([{
+        "mode": MODE_DEFAULT,
+        "flags": 0,
+        "target": "0x2222222222222222222222222222222222222222",
+        "limits": {"execution": 0, "state": 0},
+        "value": 0,
+        "data": "0x" + ("00" * 262_500),
+    }])
+    try:
+        eip8141_validate_static_constraints(floor_over_tx)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("EKK-02 boundary failure: calldata_floor_gas > TX_MAX_GAS_LIMIT unexpectedly accepted")
+
+    return {
+        "max_frames": str(MAX_FRAMES),
+        "frames_tested": "0(reject),1(pass),64(pass),65(reject)",
+        "gas_cap_tested": "intrinsic+exec==cap(pass),cap+1(reject),calldata_floor>cap(reject)",
+    }
 
 
 def eip8141_resolve_claim(frame_data: bytes, sig_hash: bytes) -> tuple[bytes, bytes, bytes]:
@@ -489,13 +658,174 @@ def require_rejected(lib, pk: bytes, sig: bytes, msg: bytes, label: str, ctx: by
     return st
 
 
+STAGE_ALLOWED_RESULTS = {
+    "fips204_hint_unpack": {
+        "INVALID_HINT_DUPLICATE_INDEX",
+        "INVALID_HINT_DECREASING_INDEX",
+        "INVALID_HINT_DECREASING_CUMULATIVE_COUNT",
+        "INVALID_HINT_EXCEEDS_OMEGA",
+        "INVALID_HINT_NONZERO_TRAILING_PADDING",
+    },
+    "fips204_z_norm_bound": {
+        "INVALID_Z_NORM_OUT_OF_RANGE",
+    },
+    "fips204_commitment_check": {
+        "INVALID_COMMITMENT_MISMATCH",
+        "INVALID_MSG_UNRESOLVED_ZERO",
+    },
+    "verifier_input_length": {
+        "INVALID_PK_LENGTH",
+        "INVALID_SIG_LENGTH",
+        "INVALID_PROOF_LENGTH",
+    },
+    "verifier_key_binding": {
+        "INVALID_KEY_MISMATCH",
+        "INVALID_KEY_ERC8543_CONFUSION",
+    },
+    "frame_execution_gas_check": {
+        "INSUFFICIENT_VERIFIER_GAS",
+    },
+    "evm_non_proof_call_dispatch": {
+        "EXCEPTIONAL_HALT_CLAIM_ONLY_CALL",
+    },
+}
+
+_CRYPTO_VERIFIER_STAGES = {
+    "fips204_hint_unpack",
+    "fips204_z_norm_bound",
+    "fips204_commitment_check",
+    "verifier_input_length",
+    "verifier_key_binding",
+}
+
+
 def validate_negative_metadata(obj: dict, label: str) -> None:
+    """Enforce strict enumerations, field types, stage consistency, and diagnostic vs consensus separation."""
+    if type(obj) is not dict:
+        raise RuntimeError(f"Expected dict metadata on {label}")
     for req in ("expected_result", "failure_stage", "expected_protocol_outcome", "spec_ref"):
-        if req not in obj or not obj[req]:
+        if req not in obj or obj[req] is None:
             raise RuntimeError(f"Missing negative outcome tag {req!r} on {label}")
+
+    exp_res = obj["expected_result"]
+    stage = obj["failure_stage"]
+    spec_ref = obj["spec_ref"]
+    out = obj["expected_protocol_outcome"]
+
+    if type(exp_res) is not str or not exp_res.strip():
+        raise RuntimeError(f"Invalid expected_result type/empty on {label}")
+    if type(stage) is not str or stage not in STAGE_ALLOWED_RESULTS:
+        raise RuntimeError(f"Unknown failure_stage {stage!r} on {label}")
+    if exp_res not in STAGE_ALLOWED_RESULTS[stage]:
+        raise RuntimeError(f"Stage/result mismatch on {label}: {stage!r} cannot emit {exp_res!r}")
+    if type(spec_ref) is not str or not spec_ref.strip():
+        raise RuntimeError(f"Invalid spec_ref type/empty on {label}")
+    if type(out) is not dict:
+        raise RuntimeError(f"expected_protocol_outcome must be a dict on {label}")
+
+    if stage in _CRYPTO_VERIFIER_STAGES:
+        exp_keys = {"verifier_return", "claim_holds", "tx_valid", "call_halted_exceptionally"}
+        if set(out.keys()) != exp_keys:
+            raise RuntimeError(f"Unexpected outcome keys on {label}: {sorted(out.keys())}")
+        if (
+            out["verifier_return"] is not False
+            or out["claim_holds"] is not False
+            or out["tx_valid"] is not False
+            or out["call_halted_exceptionally"] is not False
+        ):
+            raise RuntimeError(f"Inconsistent crypto/verifier protocol outcome on {label}: {out}")
+    elif stage == "frame_execution_gas_check":
+        exp_keys = {"verifier_return", "claim_holds", "tx_valid", "call_halted_exceptionally"}
+        if set(out.keys()) != exp_keys:
+            raise RuntimeError(f"Unexpected gas outcome keys on {label}: {sorted(out.keys())}")
+        if (
+            out["verifier_return"] is not None
+            or out["claim_holds"] is not False
+            or out["tx_valid"] is not False
+            or out["call_halted_exceptionally"] is not True
+        ):
+            raise RuntimeError(f"Inconsistent frame gas protocol outcome on {label}: {out}")
+    elif stage == "evm_non_proof_call_dispatch":
+        exp_keys = {
+            "verifier_return",
+            "claim_holds",
+            "enclosing_tx_valid_if_otherwise_valid",
+            "call_halted_exceptionally",
+            "caller_push_value",
+        }
+        if set(out.keys()) != exp_keys:
+            raise RuntimeError(f"Unexpected Case 6 outcome keys on {label}: {sorted(out.keys())}")
+        if (
+            out["verifier_return"] is not None
+            or out["claim_holds"] is not False
+            or out["enclosing_tx_valid_if_otherwise_valid"] is not True
+            or out["call_halted_exceptionally"] is not True
+            or type(out["caller_push_value"]) is not int
+            or out["caller_push_value"] != 0
+        ):
+            raise RuntimeError(f"Inconsistent Case 6 protocol outcome on {label}: {out}")
+
     raw_txt = json.dumps(obj)
     if "wasm_rc" in raw_txt:
         raise RuntimeError(f"Non-neutral implementation detail found on {label}")
+
+
+def verify_negative_metadata_controls() -> int:
+    """Negative controls proving validate_negative_metadata rejects bad enums/types/outcomes fail-closed."""
+    valid_base = {
+        "expected_result": "INVALID_KEY_MISMATCH",
+        "failure_stage": "verifier_key_binding",
+        "expected_protocol_outcome": {
+            "verifier_return": False,
+            "claim_holds": False,
+            "tx_valid": False,
+            "call_halted_exceptionally": False,
+        },
+        "spec_ref": "EIP-8557#Specification",
+    }
+    bad_controls = [
+        ("unknown_result", {**valid_base, "expected_result": "NOT_A_REAL_CODE"}),
+        ("unknown_stage", {**valid_base, "failure_stage": "invented_stage"}),
+        ("stage_result_mismatch", {**valid_base, "failure_stage": "fips204_hint_unpack"}),
+        (
+            "verifier_return_true_on_neg",
+            {
+                **valid_base,
+                "expected_protocol_outcome": {**valid_base["expected_protocol_outcome"], "verifier_return": True},
+            },
+        ),
+        (
+            "tx_valid_true_on_proof_fail",
+            {
+                **valid_base,
+                "expected_protocol_outcome": {**valid_base["expected_protocol_outcome"], "tx_valid": True},
+            },
+        ),
+        (
+            "unconditional_tx_valid_on_case6",
+            {
+                "expected_result": "EXCEPTIONAL_HALT_CLAIM_ONLY_CALL",
+                "failure_stage": "evm_non_proof_call_dispatch",
+                "expected_protocol_outcome": {
+                    "verifier_return": None,
+                    "claim_holds": False,
+                    "tx_valid": True,
+                    "call_halted_exceptionally": True,
+                    "caller_push_value": 0,
+                },
+                "spec_ref": "EIP-8557#Specification",
+            },
+        ),
+        ("wasm_rc_leak", {**valid_base, "wasm_rc": -2}),
+    ]
+    for name, sample in bad_controls:
+        try:
+            validate_negative_metadata(sample, f"neg_control:{name}")
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError(f"EKK-03 negative control {name!r} failed to reject invalid metadata")
+    return len(bad_controls)
 
 
 def main() -> int:
@@ -504,6 +834,8 @@ def main() -> int:
         raise RuntimeError("Keccak-256 self-check failed")
 
     verify_eip8141_official_hash_vectors()
+    boundary_info = verify_eip8141_static_constraint_boundaries()
+    neg_ctrl_count = verify_negative_metadata_controls()
     lib = load_openssl()
 
     # 1. Parse and verify mldsa44_32.rsp with strict length checks (byte-identical to commit 1fb5321a)
@@ -534,8 +866,17 @@ def main() -> int:
     if len(rsp_records) != EXPECTED_VALID_COUNT:
         raise RuntimeError(f"Expected {EXPECTED_VALID_COUNT} .rsp records, got {len(rsp_records)}")
 
-    # 2. Verify JSON corpus, enforce exact counts, uniqueness, and 1:1 RSP<->JSON correspondence
+    # 2. Verify JSON corpus, enforce exact counts, uniqueness, metadata semantics, and 1:1 RSP<->JSON correspondence
     doc = json.loads((here / "mldsa44_eip8557_vectors.json").read_text(encoding="utf-8"))
+    meta_sem = doc.get("metadata_semantics")
+    if (
+        type(meta_sem) is not dict
+        or meta_sem.get("diagnostic_fields") != ["expected_result", "failure_stage"]
+        or meta_sem.get("consensus_fields") != ["expected_protocol_outcome", "spec_ref"]
+        or type(meta_sem.get("note")) is not str
+        or not meta_sem["note"].strip()
+    ):
+        raise RuntimeError("Missing or malformed metadata_semantics block (diagnostic vs consensus separation)")
     valid_json = doc.get("valid_32b_vectors", [])
     neg_json = doc.get("fips204_negative_vectors", [])
     eip8141_valid = doc.get("eip8141_sig_hash_vectors", [])
@@ -592,6 +933,13 @@ def main() -> int:
     # 4. Verify all 5 canonical EIP-8141 compute_sig_hash(tx) valid FrameTx vectors
     proof_frame_count = 0
     for txv in eip8141_valid:
+        if "expected_tx_valid" in txv:
+            raise RuntimeError(f"Unconditional expected_tx_valid still present on {txv['id']}")
+        if txv.get("expected_claim_valid") is not True or txv.get("expected_tx_valid_conditional") is not True:
+            raise RuntimeError(f"Missing conditional validity flags on {txv['id']}")
+        precond = txv.get("tx_validity_preconditions")
+        if type(precond) is not str or not precond.strip():
+            raise RuntimeError(f"Missing tx_validity_preconditions on {txv['id']}")
         raw = bytes.fromhex(txv["rawTransaction"].removeprefix("0x"))
         built = eip8141_build_raw_tx(txv["tx"])
         if raw != built:
@@ -657,6 +1005,9 @@ def main() -> int:
     # 6. Verify standalone cryptographic checks & client-neutral negative metadata for EIP-8557 Cases 1-6
     cases = doc["eip8557_proof_frame_cases"]
     c1 = cases["case_1_zero_msg_resolves_to_sig_hash"]
+    c1_note = c1.get("note", "")
+    if "sig_hash derivation itself requires an EIP-8141 EL client" in c1_note or "compute_sig_hash" not in c1_note:
+        raise RuntimeError(f"Stale or incomplete Case 1 note (EKK-05): {c1_note!r}")
     c1_pk, c1_sig, c1_sh = bytes.fromhex(c1["pk"]), bytes.fromhex(c1["sig"]), bytes.fromhex(c1["resolved_sig_hash"])
     if keccak256(c1_pk).hex() != c1["key_keccak256"]:
         raise RuntimeError("Case 1 key commitment mismatch")
@@ -687,6 +1038,20 @@ def main() -> int:
     for subk, subv in cases["case_4_insufficient_verifier_gas"].get("subcases", {}).items():
         if subv.get("expected_result") != "VALID":
             validate_negative_metadata(subv, f"case4:{subk}")
+        else:
+            out = subv.get("expected_protocol_outcome")
+            if (
+                type(out) is not dict
+                or "tx_valid" in out
+                or out
+                != {
+                    "verifier_return": True,
+                    "claim_holds": True,
+                    "enclosing_tx_valid_if_otherwise_valid": True,
+                    "call_halted_exceptionally": False,
+                }
+            ):
+                raise RuntimeError(f"Expected conditional Case 4 valid outcome on {subk}, got {out}")
 
     c5 = cases["case_5_malformed_hints_and_z_norm_bound"]
     for nid in c5["negative_vector_ids"]:
@@ -700,6 +1065,8 @@ def main() -> int:
 
     print(
         f"OK: verified {len(EIP8141_OFFICIAL_HASH_VECTORS)}/5 official EIP-8141 hash oracle vectors, "
+        f"EIP-8141 static bounds ({boundary_info['frames_tested']}; {boundary_info['gas_cap_tested']}), "
+        f"{neg_ctrl_count}/{neg_ctrl_count} negative metadata controls, "
         f"{len(rsp_records)}/50 .rsp vectors, {len(valid_json)}/50 JSON valid vectors "
         f"(100% unique, 1:1 RSP/JSON match), {len(neg_json)}/14 tagged negative vectors, "
         f"{len(eip8141_valid)}/5 EIP-8141 compute_sig_hash FrameTx vectors ({proof_frame_count} proofs), "
